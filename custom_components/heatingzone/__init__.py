@@ -29,6 +29,15 @@ BOOST_START_SCHEMA = vol.Schema(
     }
 )
 BOOST_STOP_SCHEMA = vol.Schema({vol.Optional("system"): str})
+MANUAL_TUV_START_SCHEMA = vol.Schema(
+    {
+        vol.Optional("duration", default=120): vol.All(
+            vol.Coerce(int), vol.Range(min=1, max=240)
+        ),
+        vol.Optional("system"): str,
+    }
+)
+MANUAL_TUV_STOP_SCHEMA = vol.Schema({vol.Optional("system"): str})
 
 
 def _get_service_coordinators(hass: HomeAssistant, call: ServiceCall) -> list[HeatingZoneCoordinator]:
@@ -69,6 +78,18 @@ async def _async_stop_boost(hass: HomeAssistant, call: ServiceCall) -> None:
     await coordinator.async_stop_boost()
 
 
+async def _async_start_manual_tuv(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Start a time-limited TUV request independent of NT/VT scheduling."""
+    coordinator = _get_service_coordinators(hass, call)[0]
+    await coordinator.async_start_manual_tuv(call.data["duration"])
+
+
+async def _async_stop_manual_tuv(hass: HomeAssistant, call: ServiceCall) -> None:
+    """Stop a manual TUV request and return to normal control."""
+    coordinator = _get_service_coordinators(hass, call)[0]
+    await coordinator.async_stop_manual_tuv()
+
+
 async def async_setup(hass: HomeAssistant, config: dict) -> bool:
     """Register Heating Zone services."""
 
@@ -77,6 +98,12 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
 
     async def handle_boost_stop(call: ServiceCall) -> None:
         await _async_stop_boost(hass, call)
+
+    async def handle_manual_tuv_start(call: ServiceCall) -> None:
+        await _async_start_manual_tuv(hass, call)
+
+    async def handle_manual_tuv_stop(call: ServiceCall) -> None:
+        await _async_stop_manual_tuv(hass, call)
 
     hass.services.async_register(
         DOMAIN,
@@ -89,6 +116,18 @@ async def async_setup(hass: HomeAssistant, config: dict) -> bool:
         "boost_stop",
         handle_boost_stop,
         schema=BOOST_STOP_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "manual_tuv_start",
+        handle_manual_tuv_start,
+        schema=MANUAL_TUV_START_SCHEMA,
+    )
+    hass.services.async_register(
+        DOMAIN,
+        "manual_tuv_stop",
+        handle_manual_tuv_stop,
+        schema=MANUAL_TUV_STOP_SCHEMA,
     )
     return True
 
@@ -123,6 +162,8 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     coordinator = hass.data.get(DOMAIN, {}).get(entry.entry_id)
     if coordinator and coordinator.boost_active:
         await coordinator.async_stop_boost()
+    if coordinator and coordinator.manual_tuv_active:
+        await coordinator.async_stop_manual_tuv()
     
     if unload_ok := await hass.config_entries.async_unload_platforms(entry, PLATFORMS):
         coordinator = hass.data[DOMAIN].pop(entry.entry_id)
