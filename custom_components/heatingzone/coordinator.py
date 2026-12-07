@@ -21,6 +21,15 @@ from .const import (
     DEFAULT_TUV_DAY_END_HOUR,
     DEFAULT_TUV_DAY_START_HOUR,
     DEFAULT_TUV_DEMAND_BINARY_SENSOR,
+    DEFAULT_MANAGE_FVE_GRID_SWITCH,
+    DEFAULT_FVE_GRID_SOC_SENSOR,
+    DEFAULT_FVE_GRID_SOC_THRESHOLD,
+    DEFAULT_FVE_GRID_SOC_HYSTERESIS,
+    DEFAULT_FVE_GRID_POWER_FVE_SENSOR,
+    DEFAULT_FVE_GRID_POWER_GRID_SENSOR,
+    DEFAULT_FVE_GRID_POWER_LIMIT_W,
+    DEFAULT_FVE_GRID_POWER_STABLE_SECONDS,
+    DEFAULT_FVE_GRID_POWER_MAX_AGE_SECONDS,
     DEFAULT_TUV_SETPOINT_ENTITY,
     DEFAULT_TUV_TARGET_TEMP,
     DEFAULT_TUV_TEMP_DIFF_ENTITY,
@@ -52,6 +61,11 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         self.last_heat_source_on = None
         self.last_heat_source_off = None
         self._tuv_nt_completion_active = False
+        self._manual_tuv_until = None
+        self._manual_tuv_timer_cancel = None
+        self._manual_tuv_generation = 0
+        self._source_requested_fve: bool | None = None
+        self._source_low_power_since = None
         self._boost_until = None
         self._boost_ready = False
         self._boost_timer_cancel = None
@@ -64,6 +78,50 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
     def boost_active(self) -> bool:
         """Return whether the timed all-zone boost is currently active."""
         return bool(self._boost_until and dt_util.utcnow() < self._boost_until)
+
+    @property
+    def manual_tuv_active(self) -> bool:
+        """Return whether a timed manual TUV request is active."""
+        return bool(self._manual_tuv_until and dt_util.utcnow() < self._manual_tuv_until)
+
+    def _cancel_manual_tuv_timer(self) -> None:
+        """Cancel the current manual TUV expiration callback."""
+        self._manual_tuv_generation += 1
+        if self._manual_tuv_timer_cancel:
+            self._manual_tuv_timer_cancel()
+            self._manual_tuv_timer_cancel = None
+
+    async def async_start_manual_tuv(self, duration_minutes: int = 120) -> None:
+        """Request TUV heating outside tariff/time rules for a limited duration."""
+        if not 1 <= duration_minutes <= 240:
+            raise ValueError("Manual TUV duration must be between 1 and 240 minutes")
+        if not self._is_direct_heat_source_control_enabled() or not self._get_heat_source_switch():
+            raise ValueError("Direct heat source control is not configured")
+
+        self._cancel_manual_tuv_timer()
+        self._manual_tuv_until = dt_util.utcnow() + timedelta(minutes=duration_minutes)
+        generation = self._manual_tuv_generation
+        self._manual_tuv_timer_cancel = async_call_later(
+            self.hass,
+            duration_minutes * 60,
+            lambda now: self._async_expire_manual_tuv(now, generation),
+        )
+        await self.async_request_refresh()
+
+    async def async_stop_manual_tuv(self) -> None:
+        """Stop the timed manual TUV request and return to normal control."""
+        self._cancel_manual_tuv_timer()
+        self._manual_tuv_until = None
+        await self.async_request_refresh()
+
+    @callback
+    def _async_expire_manual_tuv(self, _now, generation: int) -> None:
+        """Clear the manual TUV request when its safety timeout expires."""
+        if generation != self._manual_tuv_generation:
+            return
+        self._manual_tuv_timer_cancel = None
+        self._manual_tuv_until = None
+        self.hass.async_create_task(self.async_request_refresh())
 
     def register_zone_entity(self, entity: Any) -> None:
         """Register a climate zone so boost can immediately update its outputs."""
@@ -195,6 +253,8 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
     def async_shutdown(self) -> None:
         """Cancel boost timers when this config entry unloads."""
         self._cancel_boost_timer()
+        self._cancel_manual_tuv_timer()
+        self._manual_tuv_until = None
         self._cancel_boost_preparation()
         self._boost_until = None
         self._boost_ready = False
@@ -272,6 +332,187 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         if self.entry.data.get("fve_active_when_on", True):
             return bool(switch_state)
         return not bool(switch_state)
+
+    def _get_source_switch_power_w(self, entity_id: str | None) -> float | None:
+        """Return a configured source power sensor normalized to watts."""
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if not state or state.state in ("unknown", "unavailable"):
+            return None
+        reported_at = getattr(state, "last_reported", None) or state.last_updated
+        age_seconds = (dt_util.utcnow() - reported_at).total_seconds()
+        if age_seconds < -5 or age_seconds > DEFAULT_FVE_GRID_POWER_MAX_AGE_SECONDS:
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+
+        unit = str(state.attributes.get("unit_of_measurement", "")).lower()
+        if unit in {"kw", "kilowatt", "kilowatts"}:
+            value *= 1000
+        elif unit not in {"w", "watt", "watts"}:
+            return None
+        return max(0.0, value)
+
+    def _get_fresh_source_soc(self, entity_id: str | None) -> float | None:
+        """Return battery SOC only while its sensor has reported within five minutes."""
+        if not entity_id:
+            return None
+        state = self.hass.states.get(entity_id)
+        if not state or state.state in ("unknown", "unavailable"):
+            return None
+        reported_at = getattr(state, "last_reported", None) or state.last_updated
+        age_seconds = (dt_util.utcnow() - reported_at).total_seconds()
+        if age_seconds < -5 or age_seconds > 300:
+            return None
+        try:
+            value = float(state.state)
+        except (TypeError, ValueError):
+            return None
+        return value if 0 <= value <= 100 else None
+
+    async def _async_manage_fve_grid_switch(self) -> dict[str, Any]:
+        """Switch the physical heat-pump source on SOC demand only in a low-load window."""
+        enabled = bool(
+            self.entry.data.get(
+                "manage_fve_grid_switch", DEFAULT_MANAGE_FVE_GRID_SWITCH
+            )
+        )
+        switch_entity = self._get_fve_grid_switch()
+        soc_entity = self.entry.data.get(
+            "fve_grid_soc_sensor", DEFAULT_FVE_GRID_SOC_SENSOR
+        )
+        power_limit_w = float(
+            self.entry.data.get(
+                "fve_grid_power_limit_w", DEFAULT_FVE_GRID_POWER_LIMIT_W
+            )
+        )
+        stable_seconds = max(
+            0,
+            int(
+                self.entry.data.get(
+                    "fve_grid_power_stable_seconds",
+                    DEFAULT_FVE_GRID_POWER_STABLE_SECONDS,
+                )
+            ),
+        )
+        result: dict[str, Any] = {
+            "source_switch_control_enabled": enabled,
+            "source_switch_soc_sensor": soc_entity,
+            "source_switch_soc": self._get_fresh_source_soc(soc_entity),
+            "source_switch_power_limit_w": power_limit_w,
+            "source_switch_power_w": None,
+            "source_switch_target": None,
+            "source_switch_waiting": False,
+            "source_switch_wait_reason": None,
+        }
+
+        if not enabled:
+            self._source_low_power_since = None
+            return result
+        if not switch_entity:
+            result["source_switch_waiting"] = True
+            result["source_switch_wait_reason"] = "switch_not_configured"
+            return result
+
+        switch_is_on = self._get_bool_state(switch_entity)
+        soc = result["source_switch_soc"]
+        if switch_is_on is None:
+            result["source_switch_waiting"] = True
+            result["source_switch_wait_reason"] = "switch_unavailable"
+            self._source_low_power_since = None
+            return result
+
+        fve_active_when_on = bool(
+            self.entry.data.get("fve_active_when_on", True)
+        )
+        current_fve = switch_is_on if fve_active_when_on else not switch_is_on
+        if self._source_requested_fve is None:
+            self._source_requested_fve = current_fve
+
+        if soc is None:
+            result["source_switch_waiting"] = True
+            result["source_switch_wait_reason"] = "soc_unavailable"
+            self._source_low_power_since = None
+            return result
+
+        soc_limit = float(
+            self.entry.data.get(
+                "fve_grid_soc_threshold", DEFAULT_FVE_GRID_SOC_THRESHOLD
+            )
+        )
+        soc_hysteresis = max(
+            0.0,
+            float(
+                self.entry.data.get(
+                    "fve_grid_soc_hysteresis", DEFAULT_FVE_GRID_SOC_HYSTERESIS
+                )
+            ),
+        )
+        if soc <= soc_limit:
+            self._source_requested_fve = False
+        elif soc >= min(100.0, soc_limit + soc_hysteresis):
+            self._source_requested_fve = True
+
+        target_fve = self._source_requested_fve
+        target_switch_on = target_fve if fve_active_when_on else not target_fve
+        result["source_switch_target"] = "fve" if target_fve else "grid"
+        fve_power = self._get_source_switch_power_w(
+            self.entry.data.get(
+                "fve_grid_power_fve_sensor", DEFAULT_FVE_GRID_POWER_FVE_SENSOR
+            )
+        )
+        grid_power = self._get_source_switch_power_w(
+            self.entry.data.get(
+                "fve_grid_power_grid_sensor", DEFAULT_FVE_GRID_POWER_GRID_SENSOR
+            )
+        )
+        if fve_power is not None and grid_power is not None:
+            result["source_switch_power_w"] = round(fve_power + grid_power, 1)
+
+        if switch_is_on == target_switch_on:
+            self._source_low_power_since = None
+            return result
+
+        if fve_power is None or grid_power is None:
+            self._source_low_power_since = None
+            result["source_switch_waiting"] = True
+            result["source_switch_wait_reason"] = "power_sensor_unavailable"
+            return result
+
+        total_power_w = fve_power + grid_power
+        if total_power_w > power_limit_w:
+            self._source_low_power_since = None
+            result["source_switch_waiting"] = True
+            result["source_switch_wait_reason"] = "power_above_limit"
+            return result
+
+        now = dt_util.utcnow()
+        if self._source_low_power_since is None:
+            self._source_low_power_since = now
+        stable_for = (now - self._source_low_power_since).total_seconds()
+        if stable_for < stable_seconds:
+            result["source_switch_waiting"] = True
+            result["source_switch_wait_reason"] = "power_stabilizing"
+            return result
+
+        service = "turn_on" if target_switch_on else "turn_off"
+        _LOGGER.info(
+            "Switching heat-pump source to %s: SOC %.1f%%, measured input %.1f W <= %.1f W",
+            result["source_switch_target"].upper(),
+            soc,
+            total_power_w,
+            power_limit_w,
+        )
+        await self.hass.services.async_call(
+            "switch", service, {"entity_id": switch_entity}, blocking=True
+        )
+        self._source_low_power_since = None
+        result["source_switch_waiting"] = False
+        result["source_switch_wait_reason"] = None
+        return result
 
     def _get_zone_climate_state(self, zone_name: str):
         """Return the matching climate state for a configured zone."""
@@ -786,6 +1027,12 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         hp_tuv_demand = self._get_bool_state(self._get_tuv_demand_binary_sensor())
         tuv_recharge_needed = bool(tuv_control_temp is not None and tuv_control_temp <= tuv_restart_temp)
 
+        manual_tuv_active = self.manual_tuv_active
+        if manual_tuv_active and tuv_control_temp is not None and tuv_control_temp >= tuv_target_temp:
+            self._cancel_manual_tuv_timer()
+            self._manual_tuv_until = None
+            manual_tuv_active = False
+
         if not low_cost_power_active or tuv_ready:
             self._tuv_nt_completion_active = False
         elif tuv_recharge_needed or tuv_emergency or bool(hp_tuv_demand):
@@ -805,7 +1052,9 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
 
         # Routine TUV heating is allowed only in the configured daytime window.
         # Emergency minimum temperature overrides both time and tariff limits.
-        if tuv_emergency:
+        if manual_tuv_active:
+            tuv_should_heat = True
+        elif tuv_emergency:
             tuv_should_heat = True
         elif tuv_daytime and has_nt_config:
             tuv_should_heat = bool(low_cost_power_active and (tuv_cycle_active or tuv_demand))
@@ -821,7 +1070,9 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         else:
             system_demand_state = "nic"
 
-        if tuv_should_heat:
+        if manual_tuv_active:
+            system_recommended_action = "manualni_ohrev_tuv"
+        elif tuv_should_heat:
             system_recommended_action = "ohrivat_tuv"
         elif tuv_demand and not low_cost_power_active and has_nt_config and not heating_request_active and not heating_cycle_active:
             system_recommended_action = "cekat_na_nt_s_tuv"
@@ -851,6 +1102,13 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
                 (self._boost_until - dt_util.utcnow()).total_seconds(),
             )
             boost_remaining_minutes = int((remaining_seconds + 59) // 60)
+        manual_tuv_remaining_minutes = 0
+        if manual_tuv_active and self._manual_tuv_until:
+            remaining_seconds = max(
+                0,
+                (self._manual_tuv_until - dt_util.utcnow()).total_seconds(),
+            )
+            manual_tuv_remaining_minutes = int((remaining_seconds + 59) // 60)
 
         data = {
             "nt_active": nt_active,
@@ -884,6 +1142,9 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
             "tuv_nt_completion_needed": tuv_nt_completion_needed,
             "tuv_cycle_active": tuv_cycle_active,
             "tuv_should_heat": tuv_should_heat,
+            "manual_tuv_active": manual_tuv_active,
+            "manual_tuv_until": self._manual_tuv_until.isoformat() if manual_tuv_active else None,
+            "manual_tuv_remaining_minutes": manual_tuv_remaining_minutes,
             "tuv_demand_binary_sensor": self._get_tuv_demand_binary_sensor(),
             "tuv_setpoint_entity": self._get_tuv_setpoint_entity(),
             "tuv_temp_diff_entity": self._get_tuv_temp_diff_entity(),
@@ -924,6 +1185,11 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
             "system_demand_state": system_demand_state,
             "system_recommended_action": system_recommended_action,
         }
+
+        try:
+            data.update(await self._async_manage_fve_grid_switch())
+        except Exception:
+            _LOGGER.exception("Failed to apply SOC-based FVE/GRID source control")
 
         try:
             await self.async_control_heat_source(data)
