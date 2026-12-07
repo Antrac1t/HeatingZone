@@ -143,6 +143,28 @@ SENSORS: tuple[HeatingZoneSensorDescription, ...] = (
         name="Doporucena akce systemu",
         value_key="system_recommended_action",
     ),
+    HeatingZoneSensorDescription(
+        key="source_switch_power_w",
+        name="TČ výkon pro bezpečné přepnutí",
+        value_key="source_switch_power_w",
+        native_unit_of_measurement=UnitOfPower.WATT,
+    ),
+    HeatingZoneSensorDescription(
+        key="source_switch_soc",
+        name="SOC pro přepnutí TČ",
+        value_key="source_switch_soc",
+        native_unit_of_measurement="%",
+    ),
+    HeatingZoneSensorDescription(
+        key="source_switch_target",
+        name="Cílový zdroj TČ podle SOC",
+        value_key="source_switch_target",
+    ),
+    HeatingZoneSensorDescription(
+        key="source_switch_wait_reason",
+        name="Čekání na bezpečné přepnutí TČ",
+        value_key="source_switch_wait_reason",
+    ),
 )
 
 
@@ -190,6 +212,9 @@ class HeatingZoneSystemSensor(CoordinatorEntity, SensorEntity):
             "boost_active": self.coordinator.data.get("boost_active"),
             "boost_until": self.coordinator.data.get("boost_until"),
             "boost_remaining_minutes": self.coordinator.data.get("boost_remaining_minutes", 0),
+            "manual_tuv_active": self.coordinator.data.get("manual_tuv_active", False),
+            "manual_tuv_until": self.coordinator.data.get("manual_tuv_until"),
+            "manual_tuv_remaining_minutes": self.coordinator.data.get("manual_tuv_remaining_minutes", 0),
             "heating_requesting_zones": self.coordinator.data.get("heating_requesting_zones", []),
             "heating_demand_binary_sensor": self.coordinator.data.get("heating_demand_binary_sensor"),
             "tuv_demand_binary_sensor": self.coordinator.data.get("tuv_demand_binary_sensor"),
@@ -211,4 +236,26 @@ class HeatingZoneSystemSensor(CoordinatorEntity, SensorEntity):
             "tuv_night_blocked": self.coordinator.data.get("tuv_night_blocked"),
             "nt_binary_sensor": self._entry.data.get("nt_binary_sensor"),
             "nt_remaining_time_sensor": self._entry.data.get("nt_remaining_time_sensor"),
+            "source_switch_control_enabled": self.coordinator.data.get(
+                "source_switch_control_enabled"
+            ),
+            "source_switch_waiting": self.coordinator.data.get(
+                "source_switch_waiting"
+            ),
+            "source_switch_wait_reason": self.coordinator.data.get(
+                "source_switch_wait_reason"
+            ),
+            "source_switch_target": self.coordinator.data.get("source_switch_target"),
+            "source_switch_soc_sensor": self.coordinator.data.get(
+                "source_switch_soc_sensor"
+            ),
+            "source_switch_soc_threshold": self._entry.data.get(
+                "fve_grid_soc_threshold"
+            ),
+            "source_switch_soc_hysteresis": self._entry.data.get(
+                "fve_grid_soc_hysteresis"
+            ),
+            "source_switch_power_limit_w": self.coordinator.data.get(
+                "source_switch_power_limit_w"
+            ),
         }
