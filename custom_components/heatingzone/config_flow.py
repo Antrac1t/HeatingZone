@@ -18,6 +18,14 @@ from .const import (
     DEFAULT_FVE_ACTIVE_WHEN_ON,
     DEFAULT_HEAT_LOSS_COEFFICIENT,
     DEFAULT_SUSPEND_CIRCULATION_DURING_TUV,
+    DEFAULT_MANAGE_FVE_GRID_SWITCH,
+    DEFAULT_FVE_GRID_SOC_SENSOR,
+    DEFAULT_FVE_GRID_SOC_THRESHOLD,
+    DEFAULT_FVE_GRID_SOC_HYSTERESIS,
+    DEFAULT_FVE_GRID_POWER_FVE_SENSOR,
+    DEFAULT_FVE_GRID_POWER_GRID_SENSOR,
+    DEFAULT_FVE_GRID_POWER_LIMIT_W,
+    DEFAULT_FVE_GRID_POWER_STABLE_SECONDS,
     DEFAULT_HEATING_DEMAND_BINARY_SENSOR,
     DEFAULT_HYSTERESIS,
     DEFAULT_MAX_FLOOR_TEMP,
@@ -125,6 +133,74 @@ class HeatingZoneConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
                 default=defaults.get("fve_active_when_on", DEFAULT_FVE_ACTIVE_WHEN_ON),
             )
         ] = bool
+        schema[
+            vol.Optional(
+                "manage_fve_grid_switch",
+                default=defaults.get("manage_fve_grid_switch", DEFAULT_MANAGE_FVE_GRID_SWITCH),
+            )
+        ] = bool
+        schema[
+            vol.Optional(
+                "fve_grid_soc_sensor",
+                default=defaults.get("fve_grid_soc_sensor", DEFAULT_FVE_GRID_SOC_SENSOR),
+            )
+        ] = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+        schema[
+            vol.Optional(
+                "fve_grid_soc_threshold",
+                default=defaults.get("fve_grid_soc_threshold", DEFAULT_FVE_GRID_SOC_THRESHOLD),
+            )
+        ] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0, max=100, step=1, unit_of_measurement="%",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        schema[
+            vol.Optional(
+                "fve_grid_soc_hysteresis",
+                default=defaults.get("fve_grid_soc_hysteresis", DEFAULT_FVE_GRID_SOC_HYSTERESIS),
+            )
+        ] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0, max=30, step=1, unit_of_measurement="%",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        schema[
+            vol.Optional(
+                "fve_grid_power_fve_sensor",
+                default=defaults.get("fve_grid_power_fve_sensor", DEFAULT_FVE_GRID_POWER_FVE_SENSOR),
+            )
+        ] = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+        schema[
+            vol.Optional(
+                "fve_grid_power_grid_sensor",
+                default=defaults.get("fve_grid_power_grid_sensor", DEFAULT_FVE_GRID_POWER_GRID_SENSOR),
+            )
+        ] = selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor"))
+        schema[
+            vol.Optional(
+                "fve_grid_power_limit_w",
+                default=defaults.get("fve_grid_power_limit_w", DEFAULT_FVE_GRID_POWER_LIMIT_W),
+            )
+        ] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0, max=5000, step=50, unit_of_measurement="W",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
+        schema[
+            vol.Optional(
+                "fve_grid_power_stable_seconds",
+                default=defaults.get("fve_grid_power_stable_seconds", DEFAULT_FVE_GRID_POWER_STABLE_SECONDS),
+            )
+        ] = selector.NumberSelector(
+            selector.NumberSelectorConfig(
+                min=0, max=600, step=5, unit_of_measurement="s",
+                mode=selector.NumberSelectorMode.BOX,
+            )
+        )
         schema[
             _optional_entity_key(
                 {**defaults, "heating_demand_binary_sensor": defaults.get("heating_demand_binary_sensor", DEFAULT_HEATING_DEMAND_BINARY_SENSOR)},
@@ -436,6 +512,61 @@ class HeatingZoneOptionsFlow(config_entries.OptionsFlow):
                     "fve_active_when_on",
                     default=defaults.get("fve_active_when_on", DEFAULT_FVE_ACTIVE_WHEN_ON),
                 ): bool,
+                vol.Optional(
+                    "manage_fve_grid_switch",
+                    default=defaults.get("manage_fve_grid_switch", DEFAULT_MANAGE_FVE_GRID_SWITCH),
+                ): bool,
+                vol.Optional(
+                    "fve_grid_soc_sensor",
+                    default=defaults.get("fve_grid_soc_sensor", DEFAULT_FVE_GRID_SOC_SENSOR),
+                ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+                vol.Optional(
+                    "fve_grid_soc_threshold",
+                    default=defaults.get("fve_grid_soc_threshold", DEFAULT_FVE_GRID_SOC_THRESHOLD),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=100, step=1, unit_of_measurement="%",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Optional(
+                    "fve_grid_soc_hysteresis",
+                    default=defaults.get("fve_grid_soc_hysteresis", DEFAULT_FVE_GRID_SOC_HYSTERESIS),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=30, step=1, unit_of_measurement="%",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Optional(
+                    "fve_grid_power_fve_sensor",
+                    default=defaults.get("fve_grid_power_fve_sensor", DEFAULT_FVE_GRID_POWER_FVE_SENSOR),
+                ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+                vol.Optional(
+                    "fve_grid_power_grid_sensor",
+                    default=defaults.get("fve_grid_power_grid_sensor", DEFAULT_FVE_GRID_POWER_GRID_SENSOR),
+                ): selector.EntitySelector(selector.EntitySelectorConfig(domain="sensor")),
+                vol.Optional(
+                    "fve_grid_power_limit_w",
+                    default=defaults.get("fve_grid_power_limit_w", DEFAULT_FVE_GRID_POWER_LIMIT_W),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=5000, step=50, unit_of_measurement="W",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
+                vol.Optional(
+                    "fve_grid_power_stable_seconds",
+                    default=defaults.get(
+                        "fve_grid_power_stable_seconds",
+                        DEFAULT_FVE_GRID_POWER_STABLE_SECONDS,
+                    ),
+                ): selector.NumberSelector(
+                    selector.NumberSelectorConfig(
+                        min=0, max=600, step=5, unit_of_measurement="s",
+                        mode=selector.NumberSelectorMode.BOX,
+                    )
+                ),
             }
         )
 
