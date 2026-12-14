@@ -33,6 +33,7 @@ from .const import (
     DEFAULT_TUV_SETPOINT_ENTITY,
     DEFAULT_TUV_TARGET_TEMP,
     DEFAULT_TUV_TEMP_DIFF_ENTITY,
+    DEFAULT_TUV_HEATER_DELAY_ENTITY,
     DOMAIN,
 )
 
@@ -64,6 +65,7 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         self._manual_tuv_until = None
         self._manual_tuv_timer_cancel = None
         self._manual_tuv_generation = 0
+        self._manual_tuv_original_parameters: dict[str, float] = {}
         self._source_requested_fve: bool | None = None
         self._source_low_power_since = None
         self._boost_until = None
@@ -91,6 +93,73 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
             self._manual_tuv_timer_cancel()
             self._manual_tuv_timer_cancel = None
 
+    async def _async_prepare_manual_tuv_parameters(self) -> None:
+        """Temporarily relax TUV thresholds so manual heat demand starts promptly."""
+        if self._manual_tuv_original_parameters:
+            return
+
+        parameters = {
+            "temp_diff": (
+                self._get_existing_entity_id(
+                    self.entry.data.get("tuv_temp_diff_entity"),
+                    DEFAULT_TUV_TEMP_DIFF_ENTITY,
+                ),
+                2.0,
+            ),
+            "heater_delay": (
+                self._get_existing_entity_id(
+                    None,
+                    DEFAULT_TUV_HEATER_DELAY_ENTITY,
+                ),
+                1.0,
+            ),
+        }
+
+        for key, (entity_id, forced_value) in parameters.items():
+            if not entity_id:
+                continue
+            original_value = self._get_float_state(entity_id)
+            if original_value is not None:
+                self._manual_tuv_original_parameters[key] = original_value
+            attrs = self.hass.states.get(entity_id).attributes if self.hass.states.get(entity_id) else {}
+            minimum = float(attrs.get("min", forced_value))
+            maximum = float(attrs.get("max", forced_value))
+            target_value = min(maximum, max(minimum, forced_value))
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {"entity_id": entity_id, "value": target_value},
+                blocking=True,
+            )
+
+    async def _async_restore_manual_tuv_parameters(self) -> None:
+        """Restore TUV thresholds saved before the manual heating request."""
+        if not self._manual_tuv_original_parameters:
+            return
+
+        parameters = {
+            "temp_diff": self._get_existing_entity_id(
+                self.entry.data.get("tuv_temp_diff_entity"),
+                DEFAULT_TUV_TEMP_DIFF_ENTITY,
+            ),
+            "heater_delay": self._get_existing_entity_id(
+                None,
+                DEFAULT_TUV_HEATER_DELAY_ENTITY,
+            ),
+        }
+        for key, entity_id in parameters.items():
+            original_value = self._manual_tuv_original_parameters.get(key)
+            if entity_id is None or original_value is None:
+                continue
+            await self.hass.services.async_call(
+                "number",
+                "set_value",
+                {"entity_id": entity_id, "value": original_value},
+                blocking=True,
+            )
+
+        self._manual_tuv_original_parameters.clear()
+
     async def async_start_manual_tuv(self, duration_minutes: int = 120) -> None:
         """Request TUV heating outside tariff/time rules for a limited duration."""
         if not 1 <= duration_minutes <= 240:
@@ -99,6 +168,7 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
             raise ValueError("Direct heat source control is not configured")
 
         self._cancel_manual_tuv_timer()
+        await self._async_prepare_manual_tuv_parameters()
         self._manual_tuv_until = dt_util.utcnow() + timedelta(minutes=duration_minutes)
         generation = self._manual_tuv_generation
         self._manual_tuv_timer_cancel = async_call_later(
@@ -112,16 +182,21 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         """Stop the timed manual TUV request and return to normal control."""
         self._cancel_manual_tuv_timer()
         self._manual_tuv_until = None
+        await self._async_restore_manual_tuv_parameters()
         await self.async_request_refresh()
 
     @callback
     def _async_expire_manual_tuv(self, _now, generation: int) -> None:
-        """Clear the manual TUV request when its safety timeout expires."""
+        """Clear the manual TUV request and restore normal TUV parameters."""
         if generation != self._manual_tuv_generation:
             return
         self._manual_tuv_timer_cancel = None
         self._manual_tuv_until = None
-        self.hass.async_create_task(self.async_request_refresh())
+        self.hass.async_create_task(self._async_finish_manual_tuv_expiry())
+
+    async def _async_finish_manual_tuv_expiry(self) -> None:
+        await self._async_restore_manual_tuv_parameters()
+        await self.async_request_refresh()
 
     def register_zone_entity(self, entity: Any) -> None:
         """Register a climate zone so boost can immediately update its outputs."""
@@ -251,10 +326,12 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
 
     @callback
     def async_shutdown(self) -> None:
-        """Cancel boost timers when this config entry unloads."""
+        """Cancel boost and manual TUV timers when this config entry unloads."""
         self._cancel_boost_timer()
         self._cancel_manual_tuv_timer()
         self._manual_tuv_until = None
+        if self._manual_tuv_original_parameters:
+            self.hass.async_create_task(self._async_restore_manual_tuv_parameters())
         self._cancel_boost_preparation()
         self._boost_until = None
         self._boost_ready = False
@@ -624,6 +701,13 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         return self._get_existing_entity_id(
             self.entry.data.get("tuv_temp_diff_entity"),
             DEFAULT_TUV_TEMP_DIFF_ENTITY,
+        )
+
+    def _get_tuv_heater_delay_entity(self) -> str | None:
+        """Return the TUV heater delay entity."""
+        return self._get_existing_entity_id(
+            self.entry.data.get("tuv_heater_delay_entity"),
+            DEFAULT_TUV_HEATER_DELAY_ENTITY,
         )
 
     def _get_outdoor_temp_sensor(self) -> str | None:
@@ -1031,6 +1115,7 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
         if manual_tuv_active and tuv_control_temp is not None and tuv_control_temp >= tuv_target_temp:
             self._cancel_manual_tuv_timer()
             self._manual_tuv_until = None
+            await self._async_restore_manual_tuv_parameters()
             manual_tuv_active = False
 
         if not low_cost_power_active or tuv_ready:
@@ -1148,6 +1233,7 @@ class HeatingZoneCoordinator(DataUpdateCoordinator):
             "tuv_demand_binary_sensor": self._get_tuv_demand_binary_sensor(),
             "tuv_setpoint_entity": self._get_tuv_setpoint_entity(),
             "tuv_temp_diff_entity": self._get_tuv_temp_diff_entity(),
+            "tuv_heater_delay_entity": self._get_tuv_heater_delay_entity(),
             "tuv_energy_to_target_kwh": round(
                 self._liters_delta_to_kwh(tuv_volume_liters, tuv_target_temp - (tuv_avg_temp or tuv_target_temp)),
                 3,
