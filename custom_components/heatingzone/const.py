@@ -93,6 +93,7 @@ DEFAULT_BUFFER_VOLUME_LITERS = 500
 DEFAULT_BUFFER_MIN_USABLE_TEMP = 30.0
 DEFAULT_HEAT_LOSS_COEFFICIENT = 225.8
 DEFAULT_MIN_BUFFER_TOP_TEMP = 0.0  # °C; 0 disables the buffer temperature check
+DEFAULT_TUV_HEATER_DELAY_ENTITY = "number.tepelne_cerpadlo_hot_water_heater_delay"
 
 # Update interval
 UPDATE_INTERVAL = 30  # seconds
